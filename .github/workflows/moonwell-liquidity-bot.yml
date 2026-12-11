@@ -50,7 +50,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           for i in $(seq 1 15); do
-            python moonwell_liquidity_bot.py --once --threshold 1000 || true
+            python moonwell_liquidity_bot.py --once --threshold 1000 --mode always || true
             sleep 20
           done
       - name: Save alert state
