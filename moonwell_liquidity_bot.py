@@ -109,12 +109,19 @@ def handle_messages(a, state, wait):
     url = (f"https://api.telegram.org/bot{a.token}/getUpdates?timeout={int(wait)}"
            f"&offset={offset}&allowed_updates=%5B%22message%22%5D")
     res = http_json(url, timeout=int(wait) + 15)
+    if not res.get("ok"):
+        raise RuntimeError(f"getUpdates failed: {res}")
     asked = False
     for u in res.get("result", []):
         state["tg_offset"] = u["update_id"] + 1          # mark as handled
         msg = u.get("message") or {}
-        if str(msg.get("chat", {}).get("id")) == str(a.chat) and msg.get("text"):
+        cid = str(msg.get("chat", {}).get("id"))
+        if cid == str(a.chat).strip() and msg.get("text"):
             asked = True
+            print(f"[{now()}] message received from your chat {cid}", flush=True)
+        else:
+            print(f"[{now()}] IGNORED message from chat {cid} "
+                  f"(TELEGRAM_CHAT_ID secret is set to a different value)", flush=True)
     if asked:                                              # one reply even if you sent several
         tg_send(a.token, a.chat, reply_text(a.threshold))
         print(f"[{now()}] replied to your message", flush=True)
@@ -206,6 +213,8 @@ def main():
     p.add_argument("--test", action="store_true", help="send current liquidity once and exit")
     p.add_argument("--get-chat-id", action="store_true")
     a = p.parse_args()
+    a.token = (a.token or "").strip()
+    a.chat = (a.chat or "").strip()
 
     if not a.token:
         sys.exit("Missing bot token (--token or TELEGRAM_BOT_TOKEN).")
@@ -227,6 +236,12 @@ def main():
         return
 
     print(f"[{now()}] watching mUSDC, threshold {a.threshold:,.0f} USDC, every {a.interval}s, mode {a.mode}")
+    try:
+        me = http_json(f"https://api.telegram.org/bot{a.token}/getMe")
+        print(f"[{now()}] Telegram bot OK: @{me['result']['username']}; "
+              f"replying only to chat id ending ...{a.chat[-4:]}", flush=True)
+    except Exception as e:
+        print(f"[{now()}] Telegram token check FAILED: {e}", file=sys.stderr, flush=True)
     state = load_state()
     end = time.time() + a.run_for if a.run_for else None
     next_check = 0
