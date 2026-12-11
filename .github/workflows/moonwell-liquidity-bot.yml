@@ -49,10 +49,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          for i in $(seq 1 15); do
-            python moonwell_liquidity_bot.py --once --threshold 1000 --mode always || true
-            sleep 20
-          done
+          python moonwell_liquidity_bot.py --run-for 280 --interval 20 --threshold 1000 --mode repeat --repeat-minutes 15 || true
       - name: Save alert state
         if: always()
         uses: actions/cache/save@v4
