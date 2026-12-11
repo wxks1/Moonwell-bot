@@ -18,8 +18,14 @@ Setup:
   4. Run:    python moonwell_liquidity_bot.py --token <TOKEN> --chat <CHAT_ID>
      (or set env vars TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and omit the flags)
 
-Modes:
-  --mode cross   (default) message once each time liquidity rises from <= threshold to > threshold
+Replies: send the bot any message from your chat and it answers with current
+liquidity, supplied, borrowed and utilization (only your TELEGRAM_CHAT_ID is answered).
+
+Modes ("above" means liquidity >= threshold):
+  --mode repeat  (default) message when liquidity rises above threshold, repeat every
+                 --repeat-minutes (default 15) while it stays above, and send one final
+                 message when it drops below. Then wait for the next rise.
+  --mode cross   message once each time liquidity rises above threshold
   --mode always  message on every check while liquidity is above threshold (noisy)
   --step 50      in cross mode, also message again if liquidity grows a further 50 %+ while above
 """
@@ -30,6 +36,7 @@ from datetime import datetime, timezone
 MUSDC = "0xEdc817A28E8B93B03976FBd4a3dDBc9f7D176c22"   # Moonwell mUSDC (native USDC) on Base
 USDC  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"   # native USDC on Base, 6 decimals
 SEL_GETCASH, SEL_UNDERLYING = "0x3b1d21a2", "0x6f307dc3"
+SEL_TOTALBORROWS, SEL_TOTALRESERVES = "0x47bd3718", "0x8f840ddd"
 RPCS = ["https://mainnet.base.org", "https://base-rpc.publicnode.com",
         "https://base.llamarpc.com", "https://base.drpc.org"]
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moonwell_bot_state.json")
@@ -78,6 +85,42 @@ def tg_send(token, chat, text):
         raise RuntimeError(f"Telegram error: {res}")
 
 
+def market_stats():
+    """Extra numbers for on-demand replies: available, supplied, borrowed, utilization."""
+    cash = int(eth_call(MUSDC, SEL_GETCASH), 16)
+    borrows = int(eth_call(MUSDC, SEL_TOTALBORROWS), 16)
+    reserves = int(eth_call(MUSDC, SEL_TOTALRESERVES), 16)
+    supplied = cash + borrows - reserves
+    util = borrows / supplied * 100 if supplied > 0 else 0.0
+    return cash / 1e6, supplied / 1e6, borrows / 1e6, util
+
+
+def reply_text(threshold):
+    cash, supplied, borrowed, util = market_stats()
+    status = "ABOVE" if cash >= threshold else "below"
+    return (f"Current Moonwell USDC liquidity\nLiquidity {cash:,.0f} USDC ({status} {threshold:,.0f})\n"
+            f"Supplied {supplied:,.0f} | Borrowed {borrowed:,.0f} | Utilization {util:.2f}%")
+
+
+def handle_messages(a, state, wait):
+    """Long-poll Telegram for up to `wait` seconds. If YOUR chat sent anything,
+    reply once with current liquidity. Messages from other chats are ignored."""
+    offset = state.get("tg_offset", 0)
+    url = (f"https://api.telegram.org/bot{a.token}/getUpdates?timeout={int(wait)}"
+           f"&offset={offset}&allowed_updates=%5B%22message%22%5D")
+    res = http_json(url, timeout=int(wait) + 15)
+    asked = False
+    for u in res.get("result", []):
+        state["tg_offset"] = u["update_id"] + 1          # mark as handled
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) == str(a.chat) and msg.get("text"):
+            asked = True
+    if asked:                                              # one reply even if you sent several
+        tg_send(a.token, a.chat, reply_text(a.threshold))
+        print(f"[{now()}] replied to your message", flush=True)
+    return asked
+
+
 def tg_chat_ids(token):
     res = http_json(f"https://api.telegram.org/bot{token}/getUpdates")
     seen = {}
@@ -105,28 +148,44 @@ def save_state(s):
         print(f"[{now()}] could not save state: {e}", file=sys.stderr)
 
 
-def message(amount):
+def message(amount, kind="start", threshold=1000):
+    if kind == "repeat":
+        return f"Moonwell USDC liquidity still available\nLiquidity {amount:,.0f} USDC"
+    if kind == "stop":
+        return (f"Moonwell USDC liquidity gone (below {threshold:,.0f} USDC)\n"
+                f"Liquidity {amount:,.0f} USDC. Alerts paused until it rises again.")
     return f"Moonwell USDC liquidity available\nLiquidity {amount:,.0f} USDC"
 
 
-def decide(amount, state, a):
-    """Return True if we should send a message now; mutates state."""
-    above = amount > a.threshold
-    send = False
-    if above:
+def decide(amount, state, a, t=None):
+    """Return the message to send now (or None); mutates state.
+    'Above' means liquidity >= threshold."""
+    t = time.time() if t is None else t
+    above = amount >= a.threshold
+    was_above = state.get("above", False)
+    kind = None
+    if a.mode == "repeat":
+        if above and not was_above:
+            kind = "start"                                    # crossed upward
+        elif above and t - state.get("last_sent_ts", 0) >= a.repeat_minutes * 60 - 5:
+            kind = "repeat"                                   # still above, 15 min since last msg
+        elif not above and was_above:
+            kind = "stop"                                     # dropped below: final message
+    elif above:
         if a.mode == "always":
-            send = True
-        elif not state["above"]:
-            send = True                                       # crossed upward
-        elif a.step > 0 and state["last_alert_amount"] > 0 and \
+            kind = "start"
+        elif not was_above:
+            kind = "start"
+        elif a.step > 0 and state.get("last_alert_amount", 0) > 0 and \
                 amount >= state["last_alert_amount"] * (1 + a.step / 100):
-            send = True                                       # grew a lot more while above
+            kind = "start"
     state["above"] = above
-    if send:
+    if kind:
+        state["last_sent_ts"] = t
         state["last_alert_amount"] = amount
     if not above:
         state["last_alert_amount"] = 0
-    return send
+    return message(amount, kind, a.threshold) if kind else None
 
 
 def main():
@@ -135,9 +194,15 @@ def main():
     p.add_argument("--chat", default=os.getenv("TELEGRAM_CHAT_ID"))
     p.add_argument("--threshold", type=float, default=1000)
     p.add_argument("--interval", type=int, default=20, help="seconds between checks (default 20)")
-    p.add_argument("--mode", choices=["cross", "always"], default="cross")
+    p.add_argument("--mode", choices=["repeat", "cross", "always"], default="repeat")
+    p.add_argument("--repeat-minutes", type=float, default=15,
+                   help="repeat mode: resend every N minutes while liquidity stays >= threshold")
     p.add_argument("--step", type=float, default=0, help="cross mode: re-alert after +N%% growth")
-    p.add_argument("--once", action="store_true", help="single check then exit (cron/Actions)")
+    p.add_argument("--once", action="store_true", help="single check then exit (cron)")
+    p.add_argument("--run-for", type=int, default=0,
+                   help="run for N seconds then exit (GitHub Actions); 0 = forever")
+    p.add_argument("--no-replies", action="store_true",
+                   help="do not answer messages you send to the bot")
     p.add_argument("--test", action="store_true", help="send current liquidity once and exit")
     p.add_argument("--get-chat-id", action="store_true")
     a = p.parse_args()
@@ -163,20 +228,39 @@ def main():
 
     print(f"[{now()}] watching mUSDC, threshold {a.threshold:,.0f} USDC, every {a.interval}s, mode {a.mode}")
     state = load_state()
+    end = time.time() + a.run_for if a.run_for else None
+    next_check = 0
     while True:
-        try:
-            amt = available_usdc()
-            if decide(amt, state, a):
-                tg_send(a.token, a.chat, message(amt))
-                print(f"[{now()}] ALERT sent: {amt:,.2f} USDC", flush=True)
-            else:
-                print(f"[{now()}] {amt:,.2f} USDC", flush=True)
+        if time.time() >= next_check:
+            next_check = time.time() + a.interval
+            try:
+                amt = available_usdc()
+                msg = decide(amt, state, a)
+                if msg:
+                    tg_send(a.token, a.chat, msg)
+                    print(f"[{now()}] ALERT sent: {amt:,.2f} USDC", flush=True)
+                else:
+                    print(f"[{now()}] {amt:,.2f} USDC", flush=True)
+            except Exception as e:
+                print(f"[{now()}] error: {e}", file=sys.stderr, flush=True)
             save_state(state)
+        if end and time.time() >= end:
+            break
+        # Wait until the next check, but answer your Telegram messages instantly meanwhile.
+        wait = 0 if a.once else max(0, next_check - time.time())
+        if end:
+            wait = min(wait, max(0, end - time.time()))
+        try:
+            if a.no_replies:
+                time.sleep(wait)
+            else:
+                handle_messages(a, state, wait)
+                save_state(state)
         except Exception as e:
-            print(f"[{now()}] error: {e}", file=sys.stderr, flush=True)
+            print(f"[{now()}] telegram error: {e}", file=sys.stderr, flush=True)
+            time.sleep(min(wait, 5))
         if a.once:
             break
-        time.sleep(a.interval)
 
 
 if __name__ == "__main__":
