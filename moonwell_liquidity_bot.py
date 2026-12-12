@@ -208,6 +208,9 @@ def main():
     p.add_argument("--once", action="store_true", help="single check then exit (cron)")
     p.add_argument("--run-for", type=int, default=0,
                    help="run for N seconds then exit (GitHub Actions); 0 = forever")
+    p.add_argument("--announce", action="store_true",
+                   help="send a 'Bot is running' message when the run starts")
+    p.add_argument("--tz", default="Europe/Amsterdam", help="time zone for the announce message")
     p.add_argument("--no-replies", action="store_true",
                    help="do not answer messages you send to the bot")
     p.add_argument("--test", action="store_true", help="send current liquidity once and exit")
@@ -244,6 +247,16 @@ def main():
         print(f"[{now()}] Telegram token check FAILED: {e}", file=sys.stderr, flush=True)
     state = load_state()
     end = time.time() + a.run_for if a.run_for else None
+    if a.announce:
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(a.tz)
+            until = (datetime.fromtimestamp(end, tz).strftime("%H:%M") + f" ({a.tz} time)") if end else "you stop me"
+            tg_send(a.token, a.chat,
+                    f"Bot is running\nWatching until {until}\n"
+                    f"Liquidity now {available_usdc():,.0f} USDC. Send me any message for an update.")
+        except Exception as e:
+            print(f"[{now()}] announce failed: {e}", file=sys.stderr, flush=True)
     next_check = 0
     while True:
         if time.time() >= next_check:
