@@ -1,31 +1,32 @@
-# Save as .github/workflows/moonwell-liquidity-bot.yml in a GitHub repo that has
+# Save as .github/workflows/moonwell-liquidity-bot.yml in a PUBLIC GitHub repo that has
 # moonwell_liquidity_bot.py in its root.
 # Repo secrets needed (Settings > Secrets and variables > Actions):
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 #
-# Cost note: GitHub-hosted runners are free without limit for PUBLIC repos. A private repo
-# gets about 2,000 free minutes per month, and this schedule uses far more than that.
-# Secrets stay hidden in a public repo; only the code is visible.
-#
-# Each run checks every 20 s for about 5 minutes. GitHub starts the scheduled runs every
-# ~5 minutes, but under load it can delay them, so short gaps are possible.
+# How it stays on: each run lasts ~5h50m (GitHub's maximum is 6h). At the end, the run
+# starts the next run itself, so the bot restarts automatically forever. The 6-hourly
+# schedule is only a backup in case that chain ever breaks.
+# Each run sends "Bot is running ... watching until HH:MM" to Telegram when it starts.
 name: moonwell-liquidity-bot
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "17 */6 * * *"    # backup only: every 6 hours, in case the self-restart chain ever breaks
   workflow_dispatch:
     inputs:
       test:
-        description: "Send a test message with current liquidity now"
+        description: "Only send a test message (untick to start the bot now)"
         type: boolean
-        default: true
+        default: false
+permissions:
+  contents: read
+  actions: write          # lets the run start its own next run
 concurrency:
   group: moonwell-bot
   cancel-in-progress: false
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,16 +44,25 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python moonwell_liquidity_bot.py --test
-      - name: Watch for ~5 minutes
+      - name: Watch (about 5h50m)
+        id: watch
         if: github.event_name == 'schedule' || !inputs.test
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python moonwell_liquidity_bot.py --run-for 280 --interval 20 --threshold 1000 --mode repeat --repeat-minutes 15
+          python moonwell_liquidity_bot.py --run-for 21000 --interval 20 --threshold 1000 --mode repeat --repeat-minutes 15 --announce
       - name: Save alert state
         if: always()
         uses: actions/cache/save@v4
         with:
           path: moonwell_bot_state.json
           key: bot-state-${{ github.run_id }}
+      - name: Start the next run (keeps the bot on 24/7)
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.test)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # If the watch step crashed, wait 5 min first so a broken setup can't restart in a fast loop.
+          if [ "${{ steps.watch.outcome }}" != "success" ]; then sleep 300; fi
+          gh workflow run moonwell-liquidity-bot.yml --repo "${{ github.repository }}" -f test=false
